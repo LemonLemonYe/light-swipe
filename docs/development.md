@@ -16,6 +16,8 @@
 
 `qa/` 可接收真实的模拟手势。`tools/` 中的 Python 现场检查脚本各自注明前置状态，涉及图像比较的脚本使用 Pillow。通过 `ANDROID_SERIAL` 指定专用模拟器，ADB 从 Android SDK 或 PATH 查找。运行界面与手势测试时，请检查脚本适用的界面版本。
 
+故障注入、恢复与手动取消的模拟器测试见[开发版故障恢复验证](testing/故障恢复.md)。
+
 ## 正式包
 
 维护者在本机配置 `.signing/keystore.properties`，提供 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 并使用既有签名。随后运行 `bash tools/build.sh`，脚本会执行单元测试、Release Lint、构建和签名校验。本机交付目录是 `deliverables/`。

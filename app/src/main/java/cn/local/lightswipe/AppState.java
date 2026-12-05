@@ -8,6 +8,32 @@ import java.util.Set;
 
 final class AppState {
     private static SharedPreferences prefs(Context c) { return c.getSharedPreferences("settings", Context.MODE_PRIVATE); }
+    static void recordServiceIssue(Context c,String message) {
+        appendServiceEvent(c,message,prefs(c).edit());
+    }
+    static void serviceDisconnected(Context c) {
+        appendServiceEvent(c,"无障碍服务已断开",prefs(c).edit().putBoolean("awaitingReconnect",true));
+    }
+    static void serviceConnected(Context c) {
+        if(prefs(c).getBoolean("awaitingReconnect",false))
+            appendServiceEvent(c,"无障碍服务已重新连接 · 等待手动开始",prefs(c).edit().remove("awaitingReconnect"));
+    }
+    private static synchronized void appendServiceEvent(Context c,String message,SharedPreferences.Editor edit) {
+        String time=java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"));
+        String previous=serviceHistory(c);
+        java.util.List<String> lines=new java.util.ArrayList<>();
+        lines.add(time+"　"+message);
+        if(!previous.isEmpty()) {
+            for(String line:previous.split("\n")) {
+                if(lines.size()==12) break;
+                lines.add(line);
+            }
+        }
+        edit.putString("serviceHistory",String.join("\n",lines)).remove("lastServiceIssue").apply();
+    }
+    static String serviceHistory(Context c) {
+        return prefs(c).getString("serviceHistory",prefs(c).getString("lastServiceIssue",""));
+    }
     static String target(Context c) { return prefs(c).getString("target", ""); }
     static String targetName(Context c) { return prefs(c).getString("targetName", "未选择"); }
     static void target(Context c, String pkg, String label) {

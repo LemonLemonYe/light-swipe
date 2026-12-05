@@ -12,6 +12,15 @@ import android.widget.Toast;
 
 final class SystemSetup {
     static boolean accessEnabled(Context context) {
+        ComponentName expected=new ComponentName(context,SwipeService.class);
+        try {
+            String enabled=Settings.Secure.getString(context.getContentResolver(),Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if(enabled!=null) {
+                for(String id:enabled.split(":"))
+                    if(expected.equals(ComponentName.unflattenFromString(id))) return true;
+                return false;
+            }
+        } catch(SecurityException ignored) { /* Use the service list if this setting is inaccessible. */ }
         AccessibilityManager manager = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         for (AccessibilityServiceInfo info : manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
             android.content.pm.ServiceInfo service = info.getResolveInfo().serviceInfo;
@@ -20,8 +29,15 @@ final class SystemSetup {
         return false;
     }
     static String accessStatus(Context context) {
-        if (SwipeService.instance != null) return "已连接 · 可以开始";
+        if (SwipeService.instance != null) return "已连接";
         return accessEnabled(context) ? "系统开关已开 · 服务尚未连接" : "未开启 · 需要手动开启";
+    }
+    static void explainDisconnected(Activity activity) {
+        new AlertDialog.Builder(activity).setTitle("开关已开，服务尚未连接")
+            .setMessage("先返回首页稍等，连接恢复后点「开始辅助」。如果一直未连接，在系统无障碍设置里关闭再开启「轻滑助手」。")
+            .setNegativeButton("返回首页",null)
+            .setPositiveButton("打开无障碍设置",(d,w)->open(activity,new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)))
+            .show();
     }
     static void open(Activity activity, Intent intent) {
         try { activity.startActivity(intent); }

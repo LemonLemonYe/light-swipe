@@ -39,13 +39,18 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public final class SwipeService extends AccessibilityService {
     public static SwipeService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AdRuleEngine engine = new AdRuleEngine();
+    // Created, replaced and closed only on the OCR worker.
     private TextRecognizer recognizer;
+    private static final long OCR_TIMEOUT_MS=6000;
+    private static final String SECURE_PAGE="画面受保护";
     private WindowManager wm;
     private OverlayCapsule overlay;
     private boolean draggingOverlay;
@@ -64,17 +69,29 @@ public final class SwipeService extends AccessibilityService {
     }
     private int overlayInk=Color.BLACK;
     private WindowManager.LayoutParams overlayParams;
-    private boolean monitoring, paused = true, busy, destroyed, wasTarget;
+    private boolean monitoring, paused = true, busy, destroyed;
+    private int targetWindow=-1;
     private long generation, suppressUntil;
+    // Only the main thread claims a pending screenshot. A late callback must not
+    // release the next capture or process a frame after its deadline.
+    private Runnable screenshotDeadline;
+    private boolean claimScreenshot(Runnable deadline) {
+        if(screenshotDeadline!=deadline) return false;
+        main.removeCallbacks(deadline);screenshotDeadline=null;
+        return true;
+    }
     private int lastRotation = -1, errors;
+    private String recoveryCause;
+    private long retryAt;
     private String status = "尚未开始";
     private String lastKind = "NONE";
     private long lastFrameMs;
 
     @Override public void onServiceConnected() {
         instance = this;
+        AppState.serviceConnected(this);
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        recognizer = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+        main.removeCallbacks(tick);
         // Never restart automation silently after a service/process restart.
         monitoring = false; paused = true;
         main.post(tick);
@@ -93,13 +110,14 @@ public final class SwipeService extends AccessibilityService {
 
     public void startMonitoring() {
         if (AppState.target(this).isEmpty() || !AppState.consent(this)) return;
-        generation++; errors = 0; engine.invalidate();
+        generation++; finishRecovery("重新开始辅助"); engine.invalidate();
         monitoring = true; paused = false; suppressUntil = SystemClock.elapsedRealtime() + 1000;
         setStatus("已开启 · 请打开目标应用");
     }
-    public void togglePause() {
+    private void togglePause() {
         generation++; engine.invalidate();
         paused = !paused;
+        finishRecovery(paused?"已暂停辅助":"手动继续辅助");
         if (paused) trackTime(false);
         suppressUntil = SystemClock.elapsedRealtime() + 1000;
         setStatus(paused ? "已暂停" : "识别中 · 等待广告");
@@ -107,6 +125,7 @@ public final class SwipeService extends AccessibilityService {
     }
     public void stopMonitoring() {
         generation++; engine.invalidate(); monitoring = false; paused = true;
+        finishRecovery("本次辅助已结束");
         trackTime(false); setStatus("已停止"); removeOverlay();
     }
     public void rulesChanged() {
@@ -121,19 +140,19 @@ public final class SwipeService extends AccessibilityService {
         @Override public void run() {
             if (destroyed) return;
             try { poll(); }
-            catch (RuntimeException e) { fail("识别异常，请暂停后重试"); }
+            catch (RuntimeException e) { fail("扫描页面异常"); }
             if (!destroyed) main.postDelayed(this, 850);
         }
     };
 
     private void poll() {
         if (!monitoring) { removeOverlay(); return; }
-        boolean target = targetInForeground();
-        trackTime(target && !paused);
-        if (target != wasTarget) {
-            generation++; engine.invalidate(); wasTarget = target;
+        int window=foregroundTargetWindow();
+        trackTime(window>=0 && !paused);
+        if (window!=targetWindow) {
+            generation++; engine.invalidate(); targetWindow=window;
         }
-        if (!target) {
+        if (window<0) {
             removeOverlay();
             if (!paused) setStatus("等待目标应用前台 · 其他页面不操作");
             return;
@@ -145,37 +164,44 @@ public final class SwipeService extends AccessibilityService {
             suppressUntil = SystemClock.elapsedRealtime() + 1200;
             repositionOverlay();
         }
-        if (paused || draggingOverlay || busy || SystemClock.elapsedRealtime() < suppressUntil) return;
+        if (paused || draggingOverlay || busy || SystemClock.elapsedRealtime() < Math.max(suppressUntil,retryAt)) return;
         CloudUsage.recordActive(this);
         capture(generation, rotation);
     }
 
-    private boolean targetInForeground() {
+    private int foregroundTargetWindow() {
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         KeyguardManager keyguard = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-        if (!power.isInteractive() || keyguard.isKeyguardLocked()) return false;
+        if (!power.isInteractive() || keyguard.isKeyguardLocked()) return -1;
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return false;
+        if (root == null) return -1;
         CharSequence pkg = root.getPackageName();
         boolean matches = pkg != null && pkg.toString().equals(AppState.target(this));
         Rect bounds = new Rect(); root.getBoundsInScreen(bounds);
         DisplayMetrics display = new DisplayMetrics(); wm.getDefaultDisplay().getRealMetrics(display);
         // Screen-relative gestures are supported only for a full-screen target, not split-screen/pop-up windows.
         matches &= bounds.width() >= display.widthPixels * .85f && bounds.height() >= display.heightPixels * .65f;
+        int window=matches?root.getWindowId():-1;
         root.recycle();
-        return matches;
+        return window;
     }
 
     private boolean current(long token, int rotation) {
         return !destroyed && monitoring && !paused && !draggingOverlay && generation == token
-                && wm.getDefaultDisplay().getRotation() == rotation && targetInForeground();
+                && wm.getDefaultDisplay().getRotation() == rotation && targetWindow>=0 && foregroundTargetWindow()==targetWindow;
     }
 
     private void capture(long token, int rotation) {
         busy = true;
         long started = SystemClock.elapsedRealtime();
+        Runnable deadline=()->{
+            screenshotDeadline=null;busy=false;
+            if(current(token,rotation)) fail("截屏响应超时");
+        };
+        screenshotDeadline=deadline;
+        main.postDelayed(deadline,6000);
         try {
-            takeScreenshot(Display.DEFAULT_DISPLAY, worker, new TakeScreenshotCallback() {
+            TakeScreenshotCallback callback=new TakeScreenshotCallback() {
                 @Override public void onSuccess(ScreenshotResult result) {
                     Bitmap frame = null;
                     try (HardwareBuffer buffer = result.getHardwareBuffer()) {
@@ -186,20 +212,46 @@ public final class SwipeService extends AccessibilityService {
                         }
                         if (frame == null) throw new IllegalStateException("No frame");
                         Bitmap ready = frame;
-                        main.post(() -> recognize(ready, token, rotation, started));
+                        main.post(() -> {
+                            if(!claimScreenshot(deadline)) { ready.recycle();return; }
+                            try { recognize(ready,token,rotation,started); }
+                            catch(RuntimeException e) {
+                                ready.recycle();busy=false;
+                                if(current(token,rotation)) fail("截屏预处理失败");
+                            }
+                        });
                     } catch (RuntimeException e) {
                         if (frame != null && !frame.isRecycled()) frame.recycle();
-                        main.post(() -> { busy = false; if (current(token, rotation)) fail("屏幕读取失败，请重试"); });
+                        main.post(() -> {
+                            if(!claimScreenshot(deadline)) return;
+                            busy=false;
+                            if(current(token,rotation)) fail("屏幕读取失败");
+                        });
                     }
                 }
                 @Override public void onFailure(int code) {
                     main.post(() -> {
-                        busy = false;
-                        if (current(token, rotation)) fail("无法读取屏幕（" + code + "），请检查无障碍权限");
+                        if(!claimScreenshot(deadline)) return;
+                        busy=false;
+                        if(!current(token,rotation)) return;
+                        switch(code) {
+                        case ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT:
+                            fail("截屏请求过于频繁");break;
+                        case ERROR_TAKE_SCREENSHOT_SECURE_WINDOW:
+                            skipPage(SECURE_PAGE);break;
+                        case ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS:
+                            fail("系统暂不允许截屏，请查看无障碍服务状态");break;
+                        default:
+                            fail("截屏暂时失败（"+code+"）");
+                        }
                     });
                 }
-            });
-        } catch (RuntimeException e) { busy = false; fail("无法读取屏幕，请重新开启无障碍服务"); }
+            };
+            if(android.os.Build.VERSION.SDK_INT>=34) takeScreenshotOfWindow(targetWindow,worker,callback);
+            else takeScreenshot(Display.DEFAULT_DISPLAY,worker,callback);
+        } catch (RuntimeException e) {
+            claimScreenshot(deadline);busy=false;fail("截屏暂时失败");
+        }
     }
 
     private void recognize(Bitmap frame, long token, int rotation, long started) {
@@ -208,15 +260,15 @@ public final class SwipeService extends AccessibilityService {
         if (overlay != null) {
             Rect cover = overlayBounds();
             DisplayMetrics m = new DisplayMetrics(); wm.getDefaultDisplay().getRealMetrics(m);
-            if (!frame.isMutable()) {
-                Bitmap mutable = frame.copy(Bitmap.Config.ARGB_8888, true);
-                frame.recycle(); frame = mutable;
-            }
-            Canvas canvas = new Canvas(frame); Paint paint = new Paint(); paint.setColor(Color.BLACK);
             float sx=frame.getWidth()/(float)m.widthPixels, sy=frame.getHeight()/(float)m.heightPixels;
             adaptOverlayInk(frame,cover,sx,sy);
-            canvas.drawRect((cover.left-dp(6))*sx,(cover.top-dp(6))*sy,
-                    (cover.right+dp(6))*sx,(cover.bottom+dp(6))*sy,paint);
+            // Window capture excludes accessibility overlays; only display capture needs a mask.
+            if(android.os.Build.VERSION.SDK_INT<34) {
+                Canvas canvas=new Canvas(frame);
+                Paint mask=new Paint(); mask.setColor(Color.BLACK);
+                canvas.drawRect((cover.left-dp(6))*sx,(cover.top-dp(6))*sy,
+                        (cover.right+dp(6))*sx,(cover.bottom+dp(6))*sy,mask);
+            }
         }
         processFrame(frame, token, rotation, started);
     }
@@ -227,25 +279,33 @@ public final class SwipeService extends AccessibilityService {
         boolean landscape=frame.getWidth()>frame.getHeight();
         worker.execute(()->{
             try {
+                if(recognizer==null) recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
                 List<AdRuleEngine.Line> lines=readFrame(recognizer,frame,words,phrases);
+                // Older display capture APIs can redact a secure window without an error.
+                boolean unreadable=lines.isEmpty() && isBlackFrame(frame);
                 main.post(()->{
                     try {
                         if (!current(token,rotation)) return;
+                        if(unreadable) { skipPage("截屏无可读画面");return; }
                         lines.addAll(readNativeLabels());
                         long now=SystemClock.elapsedRealtime();
                         lastFrameMs=now-started;
                         if (lastFrameMs>2200 || !current(token,rotation)) {
                             engine.invalidate();setStatus("识别较慢 · 等待新画面");return;
                         }
-                        errors=0;
+                        finishRecovery("已从新画面恢复识别");
                         AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,landscape);
                         AdRuleEngine.Decision decision=engine.accept(seen,now,AppState.rule(this,"timer"),AppState.rule(this,"direct"));
                         lastKind=decision.kind.name();setStatus(decision.message);
                         if(decision.kind==AdRuleEngine.Kind.SWIPE) swipe(token,rotation);
+                    } catch(RuntimeException e) {
+                        if(current(token,rotation)) fail("页面判断失败");
                     } finally { busy=false; }
                 });
             } catch (Exception e) {
-                main.post(()->{busy=false;if(current(token,rotation))fail("文字识别失败，请暂停后重试");});
+                closeRecognizer();
+                String reason=e instanceof TimeoutException?"文字识别超时":"文字识别失败";
+                main.post(()->{busy=false;if(current(token,rotation))fail(reason);});
             } finally { frame.recycle(); }
         });
     }
@@ -256,30 +316,49 @@ public final class SwipeService extends AccessibilityService {
         int w=original.getWidth(), h=original.getHeight();
         float scale=Math.min(1,2200f/Math.max(w,h));
         Bitmap frame=Bitmap.createScaledBitmap(original,Math.round(w*scale),Math.round(h*scale),true);
-        List<AdRuleEngine.Line> lines;
-        try {
-            Text text=com.google.android.gms.tasks.Tasks.await(reader.process(InputImage.fromBitmap(frame,0)));
-            lines=toLines(text,frame.getWidth(),frame.getHeight());
-        } finally { if(frame!=original)frame.recycle(); }
+        // ML Kit may still use its input after a timeout. Give it independent pixels.
+        if(frame==original) frame=original.copy(Bitmap.Config.ARGB_8888,false);
+        long deadline=SystemClock.elapsedRealtime()+OCR_TIMEOUT_MS;
+        int width=frame.getWidth(), height=frame.getHeight();
+        List<AdRuleEngine.Line> lines=toLines(readBitmap(reader,frame,deadline),width,height);
         boolean wide=w>h;
         AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,wide);
         if(phrases.isEmpty() || seen.waiting || seen.fullHint || (seen.ad && seen.prompt)) return lines;
         int left=wide?w/2:w/8, right=wide?w:w*7/8, top=wide?0:(int)(h*.86f), bottom=wide?h/4:h;
         Bitmap crop=Bitmap.createBitmap(original,left,top,right-left,bottom-top);
-        try {
-            Text text=com.google.android.gms.tasks.Tasks.await(reader.process(InputImage.fromBitmap(crop,0)));
-            for(Text.TextBlock block:text.getTextBlocks()) for(Text.Line line:block.getLines()) {
-                Rect r=line.getBoundingBox();
-                if(r==null)continue;
-                AdRuleEngine.Line mapped=new AdRuleEngine.Line(line.getText(),(r.left+left)/(float)w,
-                        (r.top+top)/(float)h,(r.right+left)/(float)w,(r.bottom+top)/(float)h);
-                // Clipping a prefix at the crop boundary must not turn a longer sentence into an exact match.
-                boolean inside=r.left>1 && r.top>1 && r.right<crop.getWidth()-1 && r.bottom<crop.getHeight()-1;
-                if((inside && AdRuleEngine.fullHint(mapped,phrases,wide)) ||
-                        AdRuleEngine.inspect(java.util.Collections.singletonList(mapped),words,phrases,wide).waiting) lines.add(mapped);
-            }
-        } finally {crop.recycle();}
+        int cropWidth=crop.getWidth(), cropHeight=crop.getHeight();
+        Text text=readBitmap(reader,crop,deadline);
+        for(Text.TextBlock block:text.getTextBlocks()) for(Text.Line line:block.getLines()) {
+            Rect r=line.getBoundingBox();
+            if(r==null)continue;
+            AdRuleEngine.Line mapped=new AdRuleEngine.Line(line.getText(),(r.left+left)/(float)w,
+                    (r.top+top)/(float)h,(r.right+left)/(float)w,(r.bottom+top)/(float)h);
+            // Clipping a prefix at the crop boundary must not turn a longer sentence into an exact match.
+            boolean inside=r.left>1 && r.top>1 && r.right<cropWidth-1 && r.bottom<cropHeight-1;
+            if((inside && AdRuleEngine.fullHint(mapped,phrases,wide)) ||
+                    AdRuleEngine.inspect(java.util.Collections.singletonList(mapped),words,phrases,wide).waiting) lines.add(mapped);
+        }
         return lines;
+    }
+
+    private static Text readBitmap(TextRecognizer reader, Bitmap owned, long deadline) throws Exception {
+        com.google.android.gms.tasks.Task<Text> task=null;
+        try {
+            long remaining=deadline-SystemClock.elapsedRealtime();
+            if(remaining<=0) throw new TimeoutException();
+            task=reader.process(InputImage.fromBitmap(owned,0));
+            return com.google.android.gms.tasks.Tasks.await(task,remaining,TimeUnit.MILLISECONDS);
+        } finally {
+            if(task==null || task.isComplete()) owned.recycle();
+            else task.addOnCompleteListener(Runnable::run,ignored->owned.recycle());
+        }
+    }
+
+    private void closeRecognizer() {
+        if(recognizer!=null) {
+            recognizer.close();
+            recognizer=null;
+        }
     }
 
     static List<AdRuleEngine.Line> toLines(Text text, int width, int height) {
@@ -365,10 +444,43 @@ public final class SwipeService extends AccessibilityService {
         if (!accepted) setStatus("系统未执行上滑 · 请手动处理本次广告");
     }
 
+    private static boolean isBlackFrame(Bitmap frame) {
+        // Sample inside the content, excluding status/navigation bars. A native label
+        // alone must never authorize a gesture on an unreadable black capture.
+        for(int row=1;row<=12;row++) for(int col=1;col<=12;col++) {
+            int pixel=frame.getPixel(frame.getWidth()*col/13,frame.getHeight()*row/13);
+            if(Color.red(pixel)>12 || Color.green(pixel)>12 || Color.blue(pixel)>12) return false;
+        }
+        return true;
+    }
+
+    private void skipPage(String reason) {
+        engine.invalidate();
+        if(!reason.equals(recoveryCause)) AppState.recordServiceIssue(this,reason+" · 已跳过");
+        recoveryCause=reason; errors=0; retryAt=SystemClock.elapsedRealtime()+5000;
+        setStatus(reason+" · 请手动上滑");
+    }
+
     private void fail(String message) {
-        engine.invalidate(); errors++;
-        if (errors >= 3) { paused = true; trackTime(false); generation++; }
-        setStatus(message + (paused ? " · 已暂停" : ""));
+        if(!monitoring || paused || destroyed) return;
+        engine.invalidate();
+        recoveryCause=message;
+        errors++;
+        if(errors>3) {
+            paused=true; generation++; trackTime(false);
+            finishRecovery("三次重试后仍失败 · 已暂停");
+            setStatus(message+" · 已暂停");
+            return;
+        }
+        long delay=2000L << (errors-1);
+        retryAt=SystemClock.elapsedRealtime()+delay;
+        AppState.recordServiceIssue(this,message+" · "+delay/1000+" 秒后重试");
+        setStatus("恢复中 · "+message);
+    }
+
+    private void finishRecovery(String outcome) {
+        if(recoveryCause!=null) AppState.recordServiceIssue(this,recoveryCause+" · "+outcome);
+        recoveryCause=null; errors=0; retryAt=0;
     }
     private void setStatus(String message) { status = message; updateOverlay(); }
 
@@ -376,7 +488,6 @@ public final class SwipeService extends AccessibilityService {
         if (overlay != null) return;
         overlay = new OverlayCapsule(this);
         overlay.setOnClickListener(v -> togglePause());
-        overlay.setOnLongClickListener(v -> { stopMonitoring(); return true; });
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             int originX, originY;
             @Override public boolean onDown(MotionEvent e) {
@@ -393,9 +504,6 @@ public final class SwipeService extends AccessibilityService {
             }
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 if (overlay != null) overlay.performClick(); return true;
-            }
-            @Override public void onLongPress(MotionEvent e) {
-                if (overlay != null) overlay.performLongClick();
             }
         });
         overlay.setOnTouchListener((v,e) -> {
@@ -424,7 +532,7 @@ public final class SwipeService extends AccessibilityService {
     private void updateOverlay() {
         if (overlay == null) return;
         overlay.show(compactStatus(),paused,overlayInk);
-        overlay.setContentDescription("轻滑助手："+status+(paused ? "；点按继续" : "；点按暂停")+"；拖动移动；长按停止");
+        overlay.setContentDescription("轻滑助手："+status+(paused ? "；点按继续" : "；点按暂停")+"；拖动移动");
     }
     public void refreshAppearance() {
         if (overlay == null) return;
@@ -460,7 +568,7 @@ public final class SwipeService extends AccessibilityService {
     }
     private String compactStatus() {
         if (paused) return "已暂停";
-        if (errors>0) return "识别异常";
+        if (errors>0) return "恢复中";
         if (status.contains("手动") || status.contains("打断") || status.contains("未执行")) return "请手动";
         if (status.contains("移到")) return "请移开";
         if (status.startsWith("等待倒计时")) {
@@ -509,20 +617,29 @@ public final class SwipeService extends AccessibilityService {
             generation++;engine.invalidate();suppressUntil=SystemClock.elapsedRealtime()+800;return;
         }
         // Invalidate an in-flight capture immediately when focus leaves the target application.
-        if (monitoring && !targetInForeground()) { generation++; engine.invalidate(); trackTime(false); removeOverlay(); }
+        if (monitoring && foregroundTargetWindow()!=targetWindow) { generation++; engine.invalidate(); trackTime(false); removeOverlay(); }
     }
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         generation++; engine.invalidate(); suppressUntil=SystemClock.elapsedRealtime()+1200;
         if (wm != null) repositionOverlay();
     }
-    @Override public void onInterrupt() { stopMonitoring(); }
-    @Override public boolean onUnbind(Intent intent) { stopMonitoring(); return super.onUnbind(intent); }
+    @Override public void onInterrupt() {
+        if(monitoring) AppState.recordServiceIssue(this,"系统中断了本次辅助，可回首页重新开始");
+        stopMonitoring();
+    }
+    @Override public boolean onUnbind(Intent intent) {
+        if(instance==this) instance=null;
+        stopMonitoring();
+        AppState.serviceDisconnected(this);
+        return super.onUnbind(intent);
+    }
     @Override public void onDestroy() {
+        screenshotDeadline=null;
         trackTime(false); destroyed = true; generation++; monitoring = false; paused = true;
         main.removeCallbacksAndMessages(null); removeOverlay();
         if (instance == this) instance = null;
-        if (recognizer != null) recognizer.close();
+        worker.execute(this::closeRecognizer);
         worker.shutdown(); super.onDestroy();
     }
 }

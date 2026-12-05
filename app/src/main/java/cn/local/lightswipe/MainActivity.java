@@ -16,8 +16,8 @@ import android.widget.*;
 public final class MainActivity extends SheetActivity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private static final int TITLE=0xff404568, SECONDARY=0xff565d7d, ACCENT=0xff5a63a1;
-    private TextView target, days, hours;
-    private Button primary;
+    private TextView days, hours;
+    private Button primary, target;
     private long installedAt;
     private final java.text.DecimalFormat hourFormat=new java.text.DecimalFormat("0.#");
     private final Runnable update=new Runnable() {
@@ -86,11 +86,15 @@ public final class MainActivity extends SheetActivity {
         orb.addView(primary,new FrameLayout.LayoutParams(hit,hit,Gravity.CENTER));
         LinearLayout selector=horizontal();selector.setGravity(Gravity.CENTER);
         append(wide?summary:controls,selector,wide?14:0);
-        target=label("",wide?18:16,TITLE,true);
+        target=button("",false,()->{
+            if(AppState.target(this).isEmpty()) chooseTarget(); else openTarget();
+        });
+        target.setTextSize(wide?18:16);target.setTextColor(TITLE);
+        target.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        target.setBackground(new RippleDrawable(ColorStateList.valueOf(0x165a63a1),null,surface(Color.WHITE,18,false)));
         target.setSingleLine(true);target.setEllipsize(android.text.TextUtils.TruncateAt.END);
         target.setMaxWidth(dp(Math.max(48,availableWidth-90)));
-        target.setOnClickListener(v->{if(AppState.target(this).isEmpty()) chooseTarget(); else openTarget();});
-        target.setFocusable(true);target.setGravity(Gravity.CENTER_VERTICAL);target.setMinHeight(dp(48));
+        target.setFocusable(true);target.setGravity(Gravity.CENTER);target.setMinHeight(dp(48));
         selector.addView(target);
         Button change=button("切换",false,this::chooseTarget);
         change.setTextColor(ACCENT);
@@ -136,11 +140,12 @@ public final class MainActivity extends SheetActivity {
     }
     private void next() {
         SwipeService service=SwipeService.instance;
-        if(AppState.target(this).isEmpty()) chooseTarget();
+        if(service!=null && service.isMonitoring()) service.stopMonitoring();
+        else if(AppState.target(this).isEmpty()) chooseTarget();
+        else if(service==null && AppState.consent(this) && SystemSetup.accessEnabled(this)) SystemSetup.explainDisconnected(this);
         else if(service==null || !AppState.consent(this)) SystemSetup.requestAccess(this);
         else if(!AppState.rulesReady(this)) settings("rules");
-        else if(!service.isMonitoring()) service.startMonitoring();
-        else service.togglePause();
+        else service.startMonitoring();
         refresh();
     }
     private void updateMetric(TextView view,String value,String unit) {
@@ -153,7 +158,8 @@ public final class MainActivity extends SheetActivity {
     private void refresh() {
         boolean selected=!AppState.target(this).isEmpty();
         String name=AppState.targetName(this);
-        String targetTitle="当前应用 · "+name;
+        if ("cn.local.lightswipe.qa".equals(AppState.target(this)) || "红果免费短剧".equals(name)) name="红果短剧";
+        String targetTitle=selected?name:"选择目标应用";
         if(!android.text.TextUtils.equals(target.getText(),targetTitle)) target.setText(targetTitle);
         target.setContentDescription(selected?"打开"+name:"选择目标应用");
         SwipeService service=SwipeService.instance;
@@ -164,11 +170,12 @@ public final class MainActivity extends SheetActivity {
         long total=service==null?AppState.assistanceMs(this):service.assistanceMs();
         updateMetric(hours,hourFormat.format(total/3_600_000d),"小时");
         String action;
-        if(!selected) action="选择目标应用";
+        if(service!=null && service.isMonitoring()) action="停止辅助";
+        else if(!selected) action="选择目标应用";
+        else if(service==null && AppState.consent(this) && SystemSetup.accessEnabled(this)) action="检查服务连接";
         else if(service==null || !AppState.consent(this)) action="开启上滑辅助";
         else if(!AppState.rulesReady(this)) action="设置广告跳过规则";
-        else if(!service.isMonitoring()) action="开始辅助";
-        else action=service.isPaused()?"继续辅助":"暂停辅助";
+        else action="开始辅助";
         if(!android.text.TextUtils.equals(primary.getText(),action)) primary.setText(action);
     }
     @Override public void onResume(){super.onResume();CloudUsage.initialize(this);CloudUsage.retryRevocations(this);CloudUsage.recordActive(this);handler.post(update);}

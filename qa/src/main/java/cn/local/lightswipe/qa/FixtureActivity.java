@@ -23,6 +23,7 @@ public class FixtureActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         mode=getIntent().getStringExtra("mode"); if(mode==null) mode="ready";
+        if ("secure".equals(mode)) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         light=getIntent().getBooleanExtra("light",false);
         started=android.os.SystemClock.elapsedRealtime(); report();
         setRequestedOrientation(getIntent().getBooleanExtra("freeRotate",false)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:

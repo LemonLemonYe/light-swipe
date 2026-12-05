@@ -64,16 +64,20 @@ public final class PreferencesActivity extends SheetActivity {
         heading("设置","运行诊断");
         SwipeService service=SwipeService.instance;
         LinearLayout state=card(page,16);
-        detail(state,"服务状态",service==null?"未连接":"已连接");
+        detail(state,"服务状态",SystemSetup.accessStatus(this));
         divider(state);detail(state,"辅助状态",service==null || !service.isMonitoring()?"未开始":service.isPaused()?"已暂停":"运行中");
         divider(state);detail(state,"目标应用",AppState.targetName(this));
         LinearLayout report=card(page,12);
         detail(report,"最近判断",service==null?"暂无":service.status());
+        divider(report);
+        append(report,label("最近故障与恢复",15,INK,false),8);
+        String history=AppState.serviceHistory(this);
+        append(report,label(history.isEmpty()?"暂无记录":history,13,MUTED,false),6);
         divider(report);detail(report,"系统平台","Android "+android.os.Build.VERSION.RELEASE);
         append(page,button("复制诊断信息",true,()->{
             SwipeService active=SwipeService.instance;
-            String text=active==null?"轻滑助手 "+getString(R.string.release_version)+"\n服务未连接\n机型："+android.os.Build.MODEL:active.diagnostics();
-            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("轻滑助手",text));
+            String text=active==null?"轻滑助手 "+getString(R.string.release_version)+"\n"+SystemSetup.accessStatus(this)+"\n机型："+android.os.Build.MODEL:active.diagnostics();
+            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("轻滑助手",text+"\n最近故障与恢复\n"+AppState.serviceHistory(this)));
         }),12);
         if(service!=null && service.isMonitoring()) append(page,button("停止辅助",false,()->{
             if(SwipeService.instance!=null) SwipeService.instance.stopMonitoring();
