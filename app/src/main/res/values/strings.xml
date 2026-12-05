@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">轻滑助手</string>
+    <string name="service_description">仅在你选择的应用中工作。读取当前应用信息，在本机识别屏幕中的广告、倒计时和“上滑”提示；确认可滑动后执行一次向上滑动。横屏、竖屏均可使用。屏幕图像只在内存中处理，不保存、不上传。可随时通过悬浮按钮暂停，或在此页面关闭服务。此功能用于你主动开启的操作自动化。</string>
+</resources>
