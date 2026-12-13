@@ -68,7 +68,10 @@ public class RecoveryTest {
     }
 
     private void scene(String mode) throws Exception {
-        String output=shell("am start -S -W -n cn.local.lightswipe.qa/.FixtureActivity --es mode "+mode+" --ez landscape true");
+        scene(mode,true);
+    }
+    private void scene(String mode,boolean landscape) throws Exception {
+        String output=shell("am start -S -W -n cn.local.lightswipe.qa/.FixtureActivity --es mode "+mode+" --ez landscape "+landscape);
         assertTrue(output,output.contains("Status: ok"));
     }
 
@@ -109,6 +112,108 @@ public class RecoveryTest {
     private void assertSwipes(int expected) throws Exception {
         String xml=shell("run-as cn.local.lightswipe.qa cat shared_prefs/qa.xml");
         assertTrue(xml,xml.contains("name=\"swipes\" value=\""+expected+"\""));
+    }
+
+    @Test public void landscapeCountdownRegions() throws Exception { checkAreas(true); }
+    @Test public void portraitCountdownRegions() throws Exception { checkAreas(false); }
+    private void checkAreas(boolean landscape) throws Exception {
+        AdRuleEngine.CountdownArea previous=AppState.countdownArea(service);
+        try {
+            for (String mode:new String[]{"normal","centralWait","centralTimer","gift","wait"}) {
+                startAreaScene(mode,landscape,AdRuleEngine.CountdownArea.SMART);
+                if (mode.equals("normal") || mode.equals("centralWait")) {
+                    waitFor(mode,()->service.status().contains(mode.equals("normal")?"看剧中":"等待倒计时"),10000);
+                    SystemClock.sleep(2400);
+                    assertSwipes(0);
+                } else {
+                    if (mode.equals("wait")) {
+                        waitFor("real countdown",()->service.status().contains("等待倒计时"),6000);
+                        assertSwipes(0);
+                    }
+                    waitFor(mode,()->service.status().startsWith("已上滑") || service.status().startsWith("已滑一次"),12000);
+                    SystemClock.sleep(1600);
+                    assertSwipes(1);
+                    if (mode.equals("wait")) {
+                        String xml=shell("run-as cn.local.lightswipe.qa cat shared_prefs/qa.xml");
+                        java.util.regex.Matcher delay=java.util.regex.Pattern.compile("name=\"delay\" value=\"([0-9]+)\"").matcher(xml);
+                        assertTrue(xml,delay.find());
+                        assertTrue(xml,Long.parseLong(delay.group(1))>=4000);
+                    }
+                }
+            }
+            startAreaScene("centralTimer",landscape,AdRuleEngine.CountdownArea.ORIGINAL);
+            waitFor("original central clock",()->service.status().contains("等待倒计时"),10000);
+            SystemClock.sleep(2400);
+            assertSwipes(0);
+        } finally {
+            inst.runOnMainSync(()->{service.targetChanged();AppState.countdownArea(service,previous);});
+        }
+    }
+    private void startAreaScene(String mode,boolean landscape,AdRuleEngine.CountdownArea area) throws Exception {
+        inst.runOnMainSync(()->{ service.targetChanged(); AppState.countdownArea(service,area); });
+        scene(mode,landscape);
+        inst.runOnMainSync(service::startMonitoring);
+    }
+
+    @Test public void landscapeManualPageTurnWithoutSubtitlesRearmsOnce() throws Exception {
+        checkManualTurn("pager");
+    }
+    @Test public void landscapeOldAdDuringTransitionStillRearms() throws Exception {
+        checkManualTurn("trailing");
+    }
+    private void checkManualTurn(String mode) throws Exception {
+        scene(mode);
+        inst.runOnMainSync(service::startMonitoring);
+        waitFor("same ad still latched",()->service.status().contains("未确认离开"),18000);
+        assertSwipes(1);
+        assertEquals("本次手动",compact());
+        assertTrue(AppState.holdHistory(service).contains("横屏 · 上滑后未确认翻页"));
+        android.util.DisplayMetrics m=new android.util.DisplayMetrics();
+        service.getSystemService(android.view.WindowManager.class).getDefaultDisplay().getRealMetrics(m);
+        assertTrue(m.widthPixels>m.heightPixels);
+        int x=m.widthPixels/3;
+        shell("input swipe "+x+" "+(m.heightPixels*3/4)+" "+x+" "+(m.heightPixels/4)+" 380");
+        waitFor("exit without subtitles",()->service.status().contains("看剧中"),6000);
+        assertSwipes(2); // Includes the injected manual swipe.
+        waitFor("next ad",()->service.status().startsWith("已上滑")||service.status().startsWith("已滑一次"),9000);
+        SystemClock.sleep(3000);
+        assertSwipes(3);
+    }
+
+    private String compact() throws Exception {
+        java.lang.reflect.Method method=SwipeService.class.getDeclaredMethod("compactStatus");
+        method.setAccessible(true);
+        return (String)method.invoke(service);
+    }
+    @Test public void splitBanNeverSwipesOrSavesScreenText() throws Exception {
+        scene("splitBan");
+        inst.runOnMainSync(service::startMonitoring);
+        waitFor("ban recognized",()->service.status().contains("禁止上滑"),10000);
+        assertEquals("暂不可滑",compact());
+        SystemClock.sleep(3500);
+        assertSwipes(0);
+        String history=AppState.holdHistory(service);
+        assertTrue(history.contains("横屏 · 检测到禁止上滑提示"));
+        assertFalse(history.contains("上滑继续观看剧集"));
+    }
+    @Test public void holdHistoryIsBoundedDeduplicatedAndPerTarget() {
+        Context isolated=new ContextWrapper(service) {
+            @Override public SharedPreferences getSharedPreferences(String key,int mode) {
+                return super.getSharedPreferences("qa_hold",mode);
+            }
+        };
+        isolated.getSharedPreferences("settings",0).edit().clear().commit();
+        AppState.target(isolated,"qa.one","one");
+        for(int i=0;i<10;i++) AppState.recordHold(isolated,true,AdRuleEngine.Hold.EXIT);
+        assertEquals(1,AppState.holdHistory(isolated).split("\n").length);
+        for(AdRuleEngine.Hold h:AdRuleEngine.Hold.values()) AppState.recordHold(isolated,false,h);
+        String history=AppState.holdHistory(isolated);
+        assertEquals(6,history.split("\n").length);
+        assertTrue(history.split("\n")[0].contains("竖屏 · 悬浮框挡住手势路径"));
+        AppState.target(isolated,"qa.two","two");
+        assertEquals("",AppState.holdHistory(isolated));
+        AppState.target(isolated,"qa.one","one");
+        assertEquals(history,AppState.holdHistory(isolated));
     }
 
     @Test public void hungOcrRecoversFromFreshFrame() throws Exception {

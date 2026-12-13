@@ -10,6 +10,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
+import cn.local.lightswipe.AdRuleEngine.CountdownArea;
 
 import java.util.Set;
 import java.util.TreeSet;
@@ -70,6 +71,10 @@ public final class PreferencesActivity extends SheetActivity {
         LinearLayout report=card(page,12);
         detail(report,"最近判断",service==null?"暂无":service.status());
         divider(report);
+        String holds=AppState.holdHistory(this);
+        append(report,label("最近未上滑原因",15,INK,false),8);
+        append(report,label(holds.isEmpty()?"暂无记录":holds,13,MUTED,false),6);
+        divider(report);
         append(report,label("最近故障与恢复",15,INK,false),8);
         String history=AppState.serviceHistory(this);
         append(report,label(history.isEmpty()?"暂无记录":history,13,MUTED,false),6);
@@ -77,7 +82,7 @@ public final class PreferencesActivity extends SheetActivity {
         append(page,button("复制诊断信息",true,()->{
             SwipeService active=SwipeService.instance;
             String text=active==null?"轻滑助手 "+getString(R.string.release_version)+"\n"+SystemSetup.accessStatus(this)+"\n机型："+android.os.Build.MODEL:active.diagnostics();
-            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("轻滑助手",text+"\n最近故障与恢复\n"+AppState.serviceHistory(this)));
+            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("轻滑助手",text+"\n最近未上滑原因\n"+AppState.holdHistory(this)+"\n最近故障与恢复\n"+AppState.serviceHistory(this)));
         }),12);
         if(service!=null && service.isMonitoring()) append(page,button("停止辅助",false,()->{
             if(SwipeService.instance!=null) SwipeService.instance.stopMonitoring();
@@ -124,12 +129,44 @@ public final class PreferencesActivity extends SheetActivity {
         divider(rules);
         Switch direct=option(rules,"没有倒计时的广告","识别到可上滑提示，就滑一次。","direct");
         append(page,label("关闭某一类后，该类广告由你手动上滑。更改自动保存。",13,MUTED,false),7);
+        LinearLayout area=card(page,14);
+        append(area,label("倒计时识别范围",17,INK,true),6);
+        RadioGroup choices=new RadioGroup(this);
+        choices.setOrientation(LinearLayout.VERTICAL);
+        RadioButton smart=areaOption(choices,"智能区域（推荐）");
+        RadioButton original=areaOption(choices,"原有识别范围");
+        append(area,choices,4);
+        TextView note=label("",13,MUTED,false);
+        pad(note,0,0,0,6);
+        append(area,note,2);
+        choices.setOnCheckedChangeListener((group,id)->{
+            CountdownArea value=id==smart.getId() ? CountdownArea.SMART : CountdownArea.ORIGINAL;
+            note.setText(value==CountdownArea.SMART
+                    ? "竖屏看顶部和底部，横屏看右上角和底部。明确的等待和禁止上滑提示仍全屏生效。"
+                    : "识别顶部和底部的计时，也检查中间带「倒计时」的提示。");
+            if (AppState.countdownArea(this)!=value) {
+                AppState.countdownArea(this,value);
+                rulesChanged();
+            }
+        });
+        Runnable showArea=()->choices.check(AppState.countdownArea(this)==CountdownArea.SMART
+                ? smart.getId() : original.getId());
+        showArea.run();
         for(AppState.Group group:AppState.Group.values()) editors.add(new TermEditor(group));
         append(page,button("恢复默认规则",false,()->{
             AppState.resetRules(this);timer.setChecked(true);direct.setChecked(true);
+            showArea.run();
             for(TermEditor editor:editors){editor.input.setText("");editor.toggle.setChecked(true);editor.showWords();}
             rulesChanged();
         }),10);
+    }
+    private RadioButton areaOption(RadioGroup group,String title) {
+        RadioButton option=new RadioButton(this);
+        option.setId(View.generateViewId());
+        option.setText(title);option.setTextSize(15);option.setTextColor(INK);
+        option.setMinimumHeight(dp(48));
+        group.addView(option,new RadioGroup.LayoutParams(-1,-2));
+        return option;
     }
     private Switch option(LinearLayout box,String name,String explanation,String key) {
         LinearLayout row=horizontal();pad(row,0,8,0,8);append(box,row,0);

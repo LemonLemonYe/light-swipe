@@ -34,6 +34,7 @@ import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 
+import cn.local.lightswipe.AdRuleEngine.CountdownArea;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.List;
@@ -86,6 +87,22 @@ public final class SwipeService extends AccessibilityService {
     private String status = "尚未开始";
     private String lastKind = "NONE";
     private long lastFrameMs;
+    private AdRuleEngine.Hold pendingHold;
+    private long holdSince;
+    private boolean holdRecorded;
+
+    private void observeHold(AdRuleEngine.Hold reason, long now, boolean landscape) {
+        if (reason!=pendingHold) {
+            pendingHold=reason; holdSince=now; holdRecorded=false;
+        }
+        if (reason==null || holdRecorded) return;
+        // Do not fill the history with single-frame OCR misses before a valid swipe.
+        if ((reason==AdRuleEngine.Hold.MISSING_BADGE || reason==AdRuleEngine.Hold.MISSING_HINT
+                || reason==AdRuleEngine.Hold.WAIT) && now-holdSince<2500) return;
+        AppState.recordHold(this,landscape,reason);
+        holdRecorded=true;
+    }
+
 
     @Override public void onServiceConnected() {
         instance = this;
@@ -158,8 +175,11 @@ public final class SwipeService extends AccessibilityService {
             return;
         }
         showOverlay();
+        // Keep the visible clock moving even when a capture is still in flight.
+        if (status.startsWith("等待倒计时")) updateOverlay();
         int rotation = wm.getDefaultDisplay().getRotation();
         if (rotation != lastRotation) {
+            pendingHold=null;
             lastRotation = rotation; generation++; engine.invalidate();
             suppressUntil = SystemClock.elapsedRealtime() + 1200;
             repositionOverlay();
@@ -276,11 +296,12 @@ public final class SwipeService extends AccessibilityService {
     private void processFrame(Bitmap frame, long token, int rotation, long started) {
         java.util.Set<String> words=AppState.enabledTerms(this,AppState.Group.WORD);
         java.util.Set<String> phrases=AppState.enabledTerms(this,AppState.Group.FULL);
+        CountdownArea area=AppState.countdownArea(this);
         boolean landscape=frame.getWidth()>frame.getHeight();
         worker.execute(()->{
             try {
                 if(recognizer==null) recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
-                List<AdRuleEngine.Line> lines=readFrame(recognizer,frame,words,phrases);
+                List<AdRuleEngine.Line> lines=readFrame(recognizer,frame,words,phrases,area);
                 // Older display capture APIs can redact a secure window without an error.
                 boolean unreadable=lines.isEmpty() && isBlackFrame(frame);
                 main.post(()->{
@@ -294,8 +315,9 @@ public final class SwipeService extends AccessibilityService {
                             engine.invalidate();setStatus("识别较慢 · 等待新画面");return;
                         }
                         finishRecovery("已从新画面恢复识别");
-                        AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,landscape);
+                        AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,landscape,area);
                         AdRuleEngine.Decision decision=engine.accept(seen,now,AppState.rule(this,"timer"),AppState.rule(this,"direct"));
+                        observeHold(decision.hold,now,landscape);
                         lastKind=decision.kind.name();setStatus(decision.message);
                         if(decision.kind==AdRuleEngine.Kind.SWIPE) swipe(token,rotation);
                     } catch(RuntimeException e) {
@@ -313,6 +335,11 @@ public final class SwipeService extends AccessibilityService {
     // Run on a worker. The full display supplies countdown vetoes even when the hint needs a closer look.
     static List<AdRuleEngine.Line> readFrame(TextRecognizer reader,Bitmap original,java.util.Set<String> words,
                                               java.util.Set<String> phrases) throws Exception {
+        return readFrame(reader,original,words,phrases,CountdownArea.ORIGINAL);
+    }
+
+    static List<AdRuleEngine.Line> readFrame(TextRecognizer reader,Bitmap original,java.util.Set<String> words,
+                                              java.util.Set<String> phrases,CountdownArea area) throws Exception {
         int w=original.getWidth(), h=original.getHeight();
         float scale=Math.min(1,2200f/Math.max(w,h));
         Bitmap frame=Bitmap.createScaledBitmap(original,Math.round(w*scale),Math.round(h*scale),true);
@@ -322,23 +349,61 @@ public final class SwipeService extends AccessibilityService {
         int width=frame.getWidth(), height=frame.getHeight();
         List<AdRuleEngine.Line> lines=toLines(readBitmap(reader,frame,deadline),width,height);
         boolean wide=w>h;
-        AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,wide);
-        if(phrases.isEmpty() || seen.waiting || seen.fullHint || (seen.ad && seen.prompt)) return lines;
-        int left=wide?w/2:w/8, right=wide?w:w*7/8, top=wide?0:(int)(h*.86f), bottom=wide?h/4:h;
-        Bitmap crop=Bitmap.createBitmap(original,left,top,right-left,bottom-top);
-        int cropWidth=crop.getWidth(), cropHeight=crop.getHeight();
+        AdRuleEngine.Observation seen=AdRuleEngine.inspect(lines,words,phrases,wide,area);
+        if (seen.waiting || seen.fullHint || (seen.ad && seen.prompt)) return lines;
+        if (!phrases.isEmpty()) {
+            Rect region = wide ? new Rect(w/2,0,w,h/4) : new Rect(w/8,(int)(h*.86f),w*7/8,h);
+            readRegion(reader,original,region,deadline,lines,words,phrases,area,false);
+            seen=AdRuleEngine.inspect(lines,words,phrases,wide,area);
+        }
+        if (!wide || seen.waiting || seen.fullHint || (seen.ad && seen.prompt)) return lines;
+
+        // Red fruit's landscape prompt and badge are adjacent. Read them separately
+        // only on a miss with evidence of a prompt, not on every frame of the drama.
+        boolean hintNearby = lines.stream().anyMatch(l -> l.cy()<=.25f && l.right>=.5f &&
+                (l.text.contains("上滑") || l.text.contains("继续观") || l.text.contains("继续看")));
+        if (!phrases.isEmpty() && hintNearby) {
+            readRegion(reader,original,new Rect((int)(w*.655f),(int)(h*.05f),
+                    (int)(w*.83f),(int)(h*.17f)),deadline,lines,words,phrases,area,false);
+            seen=AdRuleEngine.inspect(lines,words,phrases,true,area);
+        }
+        if (!seen.waiting && !seen.ad && seen.prompt && !seen.fullHint && !words.isEmpty()) {
+            int left=(int)(w*.84f), top=(int)(h*.045f);
+            Rect badge=new Rect(left,top,left+(int)(w*.085f),top+(int)(h*.13f));
+            readRegion(reader,original,badge,deadline,lines,words,phrases,area,true);
+        }
+        return lines;
+    }
+
+    private static void readRegion(TextRecognizer reader, Bitmap original, Rect region, long deadline,
+                                   List<AdRuleEngine.Line> lines, java.util.Set<String> words,
+                                   java.util.Set<String> phrases, CountdownArea area, boolean badgeOnly) throws Exception {
+        int w=original.getWidth(), h=original.getHeight();
+        if (region.width()<2 || region.height()<2) return;
+        Bitmap crop=Bitmap.createBitmap(original,region.left,region.top,region.width(),region.height());
+        // Small landscape badges can merge with the adjacent menu at lower
+        // resolutions. Enlarge just this retry and map its boxes back below.
+        if (badgeOnly && region.width()<200) {
+            float scale=region.width()<180 ? 2f : 1.5f;
+            Bitmap enlarged=Bitmap.createScaledBitmap(crop,Math.round(crop.getWidth()*scale),
+                    Math.round(crop.getHeight()*scale),true);
+            crop.recycle();
+            crop=enlarged;
+        }
+        int cw=crop.getWidth(), ch=crop.getHeight();
+        float sx=region.width()/(float)cw, sy=region.height()/(float)ch;
         Text text=readBitmap(reader,crop,deadline);
         for(Text.TextBlock block:text.getTextBlocks()) for(Text.Line line:block.getLines()) {
             Rect r=line.getBoundingBox();
             if(r==null)continue;
-            AdRuleEngine.Line mapped=new AdRuleEngine.Line(line.getText(),(r.left+left)/(float)w,
-                    (r.top+top)/(float)h,(r.right+left)/(float)w,(r.bottom+top)/(float)h);
-            // Clipping a prefix at the crop boundary must not turn a longer sentence into an exact match.
-            boolean inside=r.left>1 && r.top>1 && r.right<cropWidth-1 && r.bottom<cropHeight-1;
-            if((inside && AdRuleEngine.fullHint(mapped,phrases,wide)) ||
-                    AdRuleEngine.inspect(java.util.Collections.singletonList(mapped),words,phrases,wide).waiting) lines.add(mapped);
+            AdRuleEngine.Line mapped=new AdRuleEngine.Line(line.getText(),(r.left*sx+region.left)/w,
+                    (r.top*sy+region.top)/h,(r.right*sx+region.left)/w,(r.bottom*sy+region.top)/h);
+            // A clipped line can veto a swipe, but must never grant one.
+            boolean inside=r.left*sx>1 && r.top*sy>1 && (cw-r.right)*sx>1 && (ch-r.bottom)*sy>1;
+            AdRuleEngine.Observation part=AdRuleEngine.inspect(java.util.Collections.singletonList(mapped),words,phrases,w>h,area);
+            if (part.waiting || AdRuleEngine.negativeFragment(mapped)
+                    || (inside && (badgeOnly ? part.ad && !part.prompt : part.fullHint))) lines.add(mapped);
         }
-        return lines;
     }
 
     private static Text readBitmap(TextRecognizer reader, Bitmap owned, long deadline) throws Exception {
@@ -413,6 +478,7 @@ public final class SwipeService extends AccessibilityService {
         if (!current(token, rotation)) { engine.invalidate(); return; }
         DisplayMetrics metrics = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(metrics);
+        boolean wide=metrics.widthPixels>metrics.heightPixels;
         float x = metrics.widthPixels * .40f;
         if (overlay != null) {
             Rect cover=overlayBounds();
@@ -421,6 +487,7 @@ public final class SwipeService extends AccessibilityService {
                 if(candidate < cover.left-dp(12) || candidate > cover.right+dp(12)) { x=candidate; break; }
             }
             if(x >= cover.left-dp(12) && x <= cover.right+dp(12)) {
+                AppState.recordHold(this,wide,AdRuleEngine.Hold.COVERED);
                 engine.invalidate(); setStatus("请将悬浮按钮移到屏幕边缘"); return;
             }
         }
@@ -437,11 +504,16 @@ public final class SwipeService extends AccessibilityService {
                 if (generation == token && monitoring && !paused) setStatus("已上滑 · 确认页面变化");
             }
             @Override public void onCancelled(GestureDescription g) {
-                if (generation == token && monitoring && !paused)
+                if (generation == token && monitoring && !paused) {
+                    AppState.recordHold(SwipeService.this,wide,AdRuleEngine.Hold.INTERRUPTED);
                     setStatus("上滑被打断 · 请手动处理本次广告");
+                }
             }
         }, main);
-        if (!accepted) setStatus("系统未执行上滑 · 请手动处理本次广告");
+        if (!accepted) {
+            AppState.recordHold(this,wide,AdRuleEngine.Hold.REJECTED);
+            setStatus("系统未执行上滑 · 请手动处理本次广告");
+        }
     }
 
     private static boolean isBlackFrame(Bitmap frame) {
@@ -482,7 +554,11 @@ public final class SwipeService extends AccessibilityService {
         if(recoveryCause!=null) AppState.recordServiceIssue(this,recoveryCause+" · "+outcome);
         recoveryCause=null; errors=0; retryAt=0;
     }
-    private void setStatus(String message) { status = message; updateOverlay(); }
+    private void setStatus(String message) {
+        if (!monitoring || paused || targetWindow<0) pendingHold=null;
+        status = message;
+        updateOverlay();
+    }
 
     private void showOverlay() {
         if (overlay != null) return;
@@ -569,16 +645,14 @@ public final class SwipeService extends AccessibilityService {
     private String compactStatus() {
         if (paused) return "已暂停";
         if (errors>0) return "恢复中";
-        if (status.contains("手动") || status.contains("打断") || status.contains("未执行")) return "请手动";
+        if (status.contains("手动") || status.contains("打断") || status.contains("未执行")) return "本次手动";
         if (status.contains("移到")) return "请移开";
-        if (status.startsWith("等待倒计时")) {
-            java.util.regex.Matcher n=java.util.regex.Pattern.compile("[0-9]+").matcher(status);
-            return n.find() ? "等"+n.group()+"秒" : "等待中";
-        }
-        if (status.contains("倒计时") || status.contains("等待提示")) return "等待中";
+        if (status.contains("禁止上滑")) return "暂不可滑";
+        int remaining = engine.remainingSeconds(SystemClock.elapsedRealtime());
+        if (remaining > 0) return "等" + remaining + "秒";
+        if (status.startsWith("等待倒计时")) return "等提示";
+        if (status.contains("等待提示")) return "等提示";
         if (status.contains("已滑") || status.contains("已上滑")) return "已上滑";
-        if (status.contains("准备上滑") || status.contains("确认可上滑")) return "确认中";
-        if (status.startsWith("广告中")) return "广告中";
         if (status.contains("看剧中")) return "看剧中";
         return "识别中";
     }
@@ -610,11 +684,35 @@ public final class SwipeService extends AccessibilityService {
     }
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
+    private boolean isPageScroll(AccessibilityEvent event) {
+        // Ignore carousels, nested ad lists and small scrolls. Some pagers
+        // announce a page change with indices instead of a pixel delta.
+        int dx=Math.abs(event.getScrollDeltaX()), dy=Math.abs(event.getScrollDeltaY());
+        if (dx>1 && dx>=dy) return false;
+        AccessibilityNodeInfo source=event.getSource();
+        if (source==null) return false;
+        Rect bounds=new Rect();
+        try {
+            if (!source.isVisibleToUser() || !source.isScrollable()) return false;
+            source.getBoundsInScreen(bounds);
+        } finally { source.recycle(); }
+        DisplayMetrics m=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(m);
+        if (bounds.width()<m.widthPixels*.8f || bounds.height()<m.heightPixels*.7f) return false;
+        return dy>=m.heightPixels*.2f ||
+                (event.getFromIndex()>=0 && event.getFromIndex()==event.getToIndex() && event.getItemCount()>1);
+    }
+
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         // Requesting content-change events keeps Android's node cache fresh. They don't schedule extra OCR.
         if(event.getEventType()==AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)return;
         if(event.getEventType()==AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            generation++;engine.invalidate();suppressUntil=SystemClock.elapsedRealtime()+800;return;
+            if (!monitoring || paused || targetWindow<0 || event.getWindowId()!=targetWindow ||
+                    !android.text.TextUtils.equals(AppState.target(this),event.getPackageName())) return;
+            long now=SystemClock.elapsedRealtime();
+            generation++;
+            suppressUntil=Math.max(suppressUntil,now+800);
+            engine.targetScrolled(now,isPageScroll(event));
+            return;
         }
         // Invalidate an in-flight capture immediately when focus leaves the target application.
         if (monitoring && foregroundTargetWindow()!=targetWindow) { generation++; engine.invalidate(); trackTime(false); removeOverlay(); }

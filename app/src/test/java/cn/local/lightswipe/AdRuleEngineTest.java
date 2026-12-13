@@ -51,6 +51,83 @@ public class AdRuleEngineTest {
         e.accept(scene("广告","上滑继续观看剧集","00:03"),0);
         assertEquals(SWIPE,e.accept(scene("广告","上滑继续观看剧集","00:04"),900).kind);
     }
+    @Test public void expiryIsNotASkipCountdownOrPermissionToSwipe() {
+        for (String expiry:Arrays.asList("优惠券 00:29:47 后失效","优憲券００：２９：４７后失效","03:27后过期")) {
+            AdRuleEngine e=new AdRuleEngine();
+            AdRuleEngine.Observation ready=scene("广告","上滑继续观看短剧",expiry);
+            assertFalse(ready.waiting);
+            assertEquals(CONFIRM,e.accept(ready,0,false,true).kind);
+            assertEquals(SWIPE,e.accept(ready,850,false,true).kind);
+            assertSafe(scene("广告",expiry));
+            assertSafe(scene("上滑",expiry));
+            assertSafe(scene("广告","上滑",expiry+" 4秒后可上滑"));
+            assertSafe(scene("广告","上滑",expiry,"暂不可上滑"));
+            assertSafe(scene("广告","上滑",expiry,"3秒"));
+        }
+        assertSafe(scene("广告","上滑","00:04后可上滑"));
+        assertSafe(scene("广告","上滑","4后可继续观看"));
+    }
+
+    @Test public void scrollAndSustainedSubtitleFreeExitAllowOnlyAFreshAd() {
+        AdRuleEngine e=new AdRuleEngine();
+        AdRuleEngine.Observation ad=scene("广告","上滑继续观看剧集");
+        e.markSwipe(0);
+        assertEquals(LATCHED,e.accept(ad,8000).kind);
+        e.targetScrolled(9000,true);
+        e.targetScrolled(9150,false);
+        assertEquals(LATCHED,e.accept(scene(),9900).kind);
+        assertEquals(LATCHED,e.accept(scene(),10750).kind);
+        assertEquals(LATCHED,e.accept(scene(),11600).kind);
+        assertEquals(NO_AD,e.accept(scene(),12450).kind);
+        assertEquals(CONFIRM,e.accept(ad,13300).kind);
+        assertEquals(SWIPE,e.accept(ad,14150).kind);
+        e.markSwipe(14150);
+        assertEquals(LATCHED,e.accept(ad,23000).kind);
+    }
+
+    @Test public void scrollBounceAndInterruptedOrStaleExitCannotUnlock() {
+        for (String interruption:Arrays.asList("广告","上滑","3秒","invalidate","gap","expired")) {
+            AdRuleEngine e=new AdRuleEngine();
+            e.markSwipe(0);
+            e.targetScrolled(8000,true);
+            long now=interruption.equals("expired")?15000:8900;
+            assertEquals(LATCHED,e.accept(scene(),now).kind);
+            if (interruption.equals("invalidate")) e.invalidate();
+            else if (interruption.equals("gap")) now+=2500;
+            else if (!interruption.equals("expired")) e.accept(scene(interruption),now+850);
+            for(int i=2;i<9;i++) assertEquals(interruption,LATCHED,e.accept(scene(),now+i*850).kind);
+            assertEquals(LATCHED,e.accept(scene("广告","上滑"),now+8500).kind);
+        }
+    }
+
+    @Test public void damagedAdTextCanBlockRearmingButNeverTriggerASwipe() {
+        for (AdRuleEngine.Line fragment:Arrays.asList(
+                line("进入小游戏",.85f),new AdRuleEngine.Line("广告更手动",.85f,.07f,.99f,.14f),
+                line("上滑继续观着剧集",.1f))) {
+            AdRuleEngine.Observation partial=AdRuleEngine.inspect(Arrays.asList(fragment),
+                    java.util.Collections.emptySet(),java.util.Collections.singleton("上滑继续观看剧集"),true);
+            assertSafe(partial);
+            AdRuleEngine e=new AdRuleEngine();
+            e.markSwipe(0);
+            e.targetScrolled(8000,true);
+            for (int i=1;i<=7;i++) assertEquals(LATCHED,e.accept(partial,8000+i*900).kind);
+            assertEquals(LATCHED,e.accept(scene("广告","上滑"),16000).kind);
+        }
+    }
+    @Test public void nestedScrollDoesNotUnlockSubtitleFreeFrames() {
+        AdRuleEngine e=new AdRuleEngine();
+        e.markSwipe(0);
+        e.targetScrolled(8000,false);
+        for(int i=1;i<9;i++) assertEquals(LATCHED,e.accept(scene(),8000+i*850).kind);
+    }
+    @Test public void scrollCannotShortenARealCountdown() {
+        AdRuleEngine e=new AdRuleEngine();
+        assertEquals(WAIT,e.accept(scene("广告","6秒后可上滑"),0).kind);
+        e.targetScrolled(500,true);
+        for(int i=1;i<=4;i++) assertNotEquals(SWIPE,e.accept(scene(),i*1000).kind);
+        assertEquals(WAIT,e.accept(scene("广告","上滑"),5000).kind);
+        assertEquals(CONFIRM,e.accept(scene("广告","上滑"),6300).kind);
+    }
     @Test public void centralCaptionCannotTrigger() {
         assertSafe(AdRuleEngine.inspect(Arrays.asList(line("广告",.08f),line("上滑继续观看",.55f))));
     }
@@ -169,5 +246,81 @@ public class AdRuleEngineTest {
         assertSafe(AdRuleEngine.inspect(Arrays.asList(line("上滑",.9f)),words,java.util.Collections.singleton("上滑"),false));
         assertTrue(AdRuleEngine.inspect(Arrays.asList(line("上滑继续看短剧",.1f)),words,full,true).fullHint);
         assertSafe(AdRuleEngine.inspect(Arrays.asList(line("上滑继续看短剧",.9f),line("3秒",.1f)),words,full,false));
+    }
+
+    @Test public void oneTrailingAdFrameAndLateScrollTailAllowConfirmedExit() {
+        AdRuleEngine e=new AdRuleEngine();
+        AdRuleEngine.Observation ad=scene("广告","上滑继续观看剧集");
+        e.markSwipe(0);
+        e.targetScrolled(9000,true);
+        e.targetScrolled(9900,false);
+        assertEquals(LATCHED,e.accept(ad,10800).kind);
+        for (long t:new long[]{11650,12500,13350}) assertEquals(LATCHED,e.accept(scene(),t).kind);
+        assertEquals(NO_AD,e.accept(scene(),14200).kind);
+        assertEquals(CONFIRM,e.accept(ad,15050).kind);
+        assertEquals(SWIPE,e.accept(ad,15900).kind);
+    }
+
+    @Test public void repeatedOldFramesAndAutoGestureBounceKeepLock() {
+        for(long scroll:new long[]{450,9000}) {
+            AdRuleEngine e=new AdRuleEngine();
+            AdRuleEngine.Observation ad=scene("广告","上滑");
+            e.markSwipe(0);
+            e.targetScrolled(scroll,true);
+            assertEquals(LATCHED,e.accept(ad,scroll+1350).kind);
+            if(scroll>1000) assertEquals(LATCHED,e.accept(ad,scroll+2200).kind);
+            for(int i=0;i<4;i++) assertEquals(LATCHED,e.accept(scene(),scroll+2800+i*850).kind);
+            assertEquals(LATCHED,e.accept(ad,scroll+6350).kind);
+        }
+    }
+
+    @Test public void negativeFragmentsVetoAdjacentHintsInEitherOrder() {
+        for(boolean wide:new boolean[]{true,false}) {
+            for(String ban:Arrays.asList("禁止","请勿","暂时不能","不要","不支持","暂不可","无法","不允许")) {
+                AdRuleEngine.Line hint=line("上滑继续观看剧集",wide?.105f:.92f);
+                AdRuleEngine.Line prefix=line(ban,wide?.035f:.85f);
+                for (List<AdRuleEngine.Line> pair:Arrays.asList(Arrays.asList(prefix,hint),Arrays.asList(hint,prefix))) {
+                    AdRuleEngine.Observation o=AdRuleEngine.inspect(pair,java.util.Collections.emptySet(),
+                            java.util.Collections.singleton("上滑继续观看剧集"),wide);
+                    assertTrue(ban,o.waiting);
+                    assertSafe(o);
+                }
+            }
+        }
+        assertSafe(scene("广告","请勿","上滑"));
+        AdRuleEngine.Observation custom=AdRuleEngine.inspect(Arrays.asList(line("广告",.08f),
+                line("禁止",.07f),line("继续看剧",.13f)),java.util.Collections.singleton("继续看剧"));
+        assertSafe(custom);
+        assertFalse(AdRuleEngine.inspect(Arrays.asList(line("广告",.1f),line("禁止",.6f),line("上滑",.1f))).waiting);
+    }
+
+    @Test public void marketingCannotImplyCountdownExitOrSwipe() {
+        for (String label:Arrays.asList("80后的回忆","90后青春","300金币","优惠券剩余00:29:47后失效",
+                "优惠券剩余：29:47后过期","商家推荐","精彩应用")) {
+            assertSafe(scene(label));
+            AdRuleEngine e=new AdRuleEngine();
+            AdRuleEngine.Observation ready=scene("广告",label,"上滑");
+            assertEquals(label,CONFIRM,e.accept(ready,0,false,true).kind);
+            assertEquals(SWIPE,e.accept(ready,850,false,true).kind);
+            e.markSwipe(850);
+            for(int i=2;i<12;i++) assertEquals(label,LATCHED,e.accept(scene(label),i*850).kind);
+            assertEquals(LATCHED,e.accept(ready,11000).kind);
+        }
+        for(String timer:Arrays.asList("剩余4秒","10后可上滑","00:10后可上滑","4秒后可上滑","暂不可上滑")) {
+            assertSafe(scene("广告","上滑","优惠券剩余00:29:47后失效"+timer));
+        }
+    }
+
+    @Test public void aBanDoesNotReclassifyAnAdOrEnableDisabledRules() {
+        AdRuleEngine e=new AdRuleEngine();
+        AdRuleEngine.Observation ready=scene("广告","上滑");
+        assertEquals(WAIT,e.accept(scene("禁止","上滑"),0,true,false).kind);
+        assertEquals(UNCERTAIN,e.accept(ready,850,true,false).kind);
+        assertEquals(UNCERTAIN,e.accept(ready,1700,true,false).kind);
+        e.reset();
+        assertEquals(WAIT,e.accept(scene("禁止","上滑","3秒"),0,false,true).kind);
+        assertEquals(WAIT,e.accept(ready,1700,false,true).kind);
+        assertEquals(UNCERTAIN,e.accept(ready,4000,false,true).kind);
+        assertEquals(UNCERTAIN,e.accept(ready,4850,false,true).kind);
     }
 }

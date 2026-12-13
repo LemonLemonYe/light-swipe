@@ -7,7 +7,17 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 final class AppState {
-    private static SharedPreferences prefs(Context c) { return c.getSharedPreferences("settings", Context.MODE_PRIVATE); }
+    private static final String SMART_DEFAULT = "smartCountdownDefault";
+    private static final String SMART_AREA = "smartCountdown";
+    private static SharedPreferences prefs(Context c) {
+        SharedPreferences p=c.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        // Decide once, before any first-run writes, including ones from the service.
+        if (!p.contains(SMART_DEFAULT)) initializeAreaDefault(p);
+        return p;
+    }
+    private static synchronized void initializeAreaDefault(SharedPreferences p) {
+        if (!p.contains(SMART_DEFAULT)) p.edit().putBoolean(SMART_DEFAULT,p.getAll().isEmpty()).apply();
+    }
     static void recordServiceIssue(Context c,String message) {
         appendServiceEvent(c,message,prefs(c).edit());
     }
@@ -33,6 +43,24 @@ final class AppState {
     }
     static String serviceHistory(Context c) {
         return prefs(c).getString("serviceHistory",prefs(c).getString("lastServiceIssue",""));
+    }
+    static String holdHistory(Context c) {
+        return prefs(c).getString(ruleKey(c,"holdHistory"),"");
+    }
+    static void recordHold(Context c, boolean landscape, AdRuleEngine.Hold reason) {
+        String key=ruleKey(c,"holdHistory");
+        String previous=prefs(c).getString(key,"");
+        String entry=(landscape?"横屏":"竖屏")+" · "+reason.label;
+        long now=System.currentTimeMillis();
+        long elapsed=now-prefs(c).getLong(key+".time",0);
+        String[] rows=previous.split("\n",6);
+        if (elapsed>=0 && elapsed<60_000 && rows[0].endsWith(entry)) return;
+        String time=java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"));
+        StringBuilder result=new StringBuilder(time).append("　").append(entry);
+        for (int i=0;i<Math.min(5,rows.length);i++) {
+            if (!rows[i].isEmpty()) result.append('\n').append(rows[i]);
+        }
+        prefs(c).edit().putString(key,result.toString()).putLong(key+".time",now).apply();
     }
     static String target(Context c) { return prefs(c).getString("target", ""); }
     static String targetName(Context c) { return prefs(c).getString("targetName", "未选择"); }
@@ -77,6 +105,14 @@ final class AppState {
     static void rule(Context c,String field,boolean value) {
         prefs(c).edit().putBoolean(ruleKey(c,field),value).apply();
     }
+    static AdRuleEngine.CountdownArea countdownArea(Context c) {
+        SharedPreferences p=prefs(c);
+        return p.getBoolean(ruleKey(c,SMART_AREA),p.getBoolean(SMART_DEFAULT,false))
+                ? AdRuleEngine.CountdownArea.SMART : AdRuleEngine.CountdownArea.ORIGINAL;
+    }
+    static void countdownArea(Context c,AdRuleEngine.CountdownArea area) {
+        rule(c,SMART_AREA,area==AdRuleEngine.CountdownArea.SMART);
+    }
     enum Group {
         FULL("fullTerms","fullOn","完整提示"), WORD("terms","wordOn","普通关键词");
         final String termsKey, enabledKey, title;
@@ -108,7 +144,7 @@ final class AppState {
     static void resetRules(Context c) {
         SharedPreferences.Editor edit=prefs(c).edit();
         for(Group group: Group.values()) edit.remove(ruleKey(c,group.termsKey)).remove(ruleKey(c,group.enabledKey));
-        edit.remove(ruleKey(c,"timer")).remove(ruleKey(c,"direct")).apply();
+        edit.remove(ruleKey(c,"timer")).remove(ruleKey(c,"direct")).remove(ruleKey(c,SMART_AREA)).apply();
     }
     static boolean rulesReady(Context c) {
         return (rule(c,"timer") || rule(c,"direct")) &&
